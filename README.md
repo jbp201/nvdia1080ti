@@ -1,4 +1,7 @@
-# Pascal frame-pacing lab
+# nvdia1080ti
+为nvdia1080ti电脑做游戏优化的一个项目
+
+## Pascal frame-pacing lab
 
 A dependency-free offline diagnostic for an opt-in Direct3D 12 compatibility renderer, tested with a GTX 1080 Ti host. It distinguishes real and interpolated **successful DXGI Present submissions** and measures how evenly they are spaced. This is **not a game download, a graphics driver, or a claimed FPS boost**. It contains no game code, content, binaries, saves, captures, or recorded traces.
 
