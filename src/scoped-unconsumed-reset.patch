@@ -1,0 +1,186 @@
+--- a/crates/victory-gpu/src/fsr_fg.rs
++++ b/crates/victory-gpu/src/fsr_fg.rs
+@@ -107,12 +107,20 @@
+     pub flags: u32,
+ }
+ 
++#[path = "cut_carry.rs"]
++mod cut_carry;
++
+ #[derive(Clone)]
+ struct Noted {
+     id: u64,
++    stream_id: u64,
+     depth: Arc<crate::resource::HostTexture>,
+     motion: Arc<crate::resource::HostTexture>,
+     camera: Camera,
++}
++
++impl cut_carry::Sample for Noted {
++    fn id(&self)->u64{self.id} fn reset(&self)->bool{self.camera.reset} fn stream(&self)->u64{self.stream_id} fn mark_reset(&mut self){self.camera.reset=true;}
+ }
+ 
+ pub(crate) struct Inputs {
+@@ -591,6 +599,7 @@
+ /// Records depth, motion vectors, and camera parameters from an upscaler
+ /// dispatch before its command list is submitted; returns its unique id.
+ pub(crate) fn note_upscale(
++    stream_id: u64,
+     depth: Arc<crate::resource::HostTexture>,
+     motion: Arc<crate::resource::HostTexture>,
+     camera: Camera,
+@@ -601,7 +610,7 @@
+     if pending.len() >= 32 {
+         pending.drain(..16);
+     }
+-    pending.push(Noted { id, depth, motion, camera });
++    pending.push(Noted { id, stream_id, depth, motion, camera });
+     id
+ }
+ 
+@@ -617,7 +626,16 @@
+     };
+     if let Some(noted) = noted {
+         let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+-        if latest.as_ref().is_none_or(|l| l.id < noted.id) {
++        static CARRY_IN_QA:OnceLock<bool>=OnceLock::new();
++        let carry=*CARRY_IN_QA.get_or_init(||std::env::var_os("VICTORY_LOCAL_QA").is_some_and(|v|!v.is_empty()) && std::env::var_os("VICTORY_LOCAL_CARRY_FG_RESET").is_some_and(|v|v=="1"));
++        if carry && using_helixsr_fg(){
++            // The existing SUBMITTED lock is also held when fresh_inputs() advances PRESENTED_ID.
++            let consumed=PRESENTED_ID.load(Relaxed);let result=cut_carry::merge(&mut *latest,noted,consumed);
++            if result!=cut_carry::Carry::None{
++                static CARRIES:AtomicU64=AtomicU64::new(0);let n=CARRIES.fetch_add(1,Relaxed)+1;
++                if n.is_power_of_two(){tracing::info!(occurred=n,?result,consumed,"LOCAL_QA FG carried an unconsumed history reset");}
++            }
++        }else if latest.as_ref().is_none_or(|l| l.id < noted.id) {
+             *latest = Some(noted);
+         }
+     }
+--- a/crates/victory-gpu/src/external.rs
++++ b/crates/victory-gpu/src/external.rs
+@@ -169,6 +169,7 @@
+ /// Notes an upscaler dispatch's depth, motion vectors, and camera parameters
+ /// on `list` for AMD FSR 3.1 frame generation (`VICTORY_FSR_FRAMEGEN=1`).
+ pub fn note_fsr_upscale(
++    stream_id: u64,
+     list: *const Object,
+     depth: *const Object,
+     motion: *const Object,
+@@ -185,7 +186,7 @@
+     ) else {
+         return;
+     };
+-    let id = crate::fsr_fg::note_upscale(depth_copy, motion_copy, camera);
++    let id = crate::fsr_fg::note_upscale(stream_id,depth_copy, motion_copy, camera);
+     host_list.note_upscale(id);
+ }
+ 
+--- a/crates/victory-hle/src/modules/fidelityfx.rs
++++ b/crates/victory-hle/src/modules/fidelityfx.rs
+@@ -177,7 +177,9 @@
+ 
+ /// Upscaler creation flags remembered per host context handle, so FSR 3.1
+ /// frame generation receives exact depth/MV flags (`FFX_DEPTH_INVERTED`, etc.).
+-static CONTEXT_FLAGS: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> =
++// Unique per successful create (including handle reuse). Zero denotes an untracked context.
++static NEXT_RENDER_STREAM:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
++static CONTEXT_FLAGS: std::sync::Mutex<std::collections::BTreeMap<usize, (u32,u64)>> =
+     std::sync::Mutex::new(std::collections::BTreeMap::new());
+ 
+ macro_rules! once {
+@@ -483,7 +485,7 @@
+         CONTEXT_FLAGS
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+-            .insert(ctx_key, upscale.flags);
++            .insert(ctx_key, (upscale.flags, NEXT_RENDER_STREAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+     }
+     let mut version = ProviderVersion {
+         header: Header {
+@@ -616,16 +618,17 @@
+     }
+     // SAFETY: the title passes its context, the host's.
+     let ctx = unsafe { *context };
+-    let create_flags = CONTEXT_FLAGS
++    let (create_flags,history_stream) = CONTEXT_FLAGS
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+         .get(&(ctx as usize))
+         .copied()
+-        .unwrap_or(0);
++        .unwrap_or((0,0));
+     let job = Job {
+         dispatch,
+         context: ctx,
+         create_flags,
++        history_stream,
+     };
+     victory_gpu::external::later(
+         list,
+@@ -642,6 +645,7 @@
+     dispatch: DispatchUpscale,
+     context: *mut c_void,
+     create_flags: u32,
++    history_stream: u64,
+ }
+ 
+ // SAFETY: plain values and the title's objects, which live until its list
+@@ -788,6 +792,7 @@
+             let r = &dispatch.rest;
+             let f = |i: usize| f32::from_bits(r[i]);
+             victory_gpu::external::note_fsr_upscale(
++                self.history_stream,
+                 list,
+                 title_depth,
+                 title_motion,
+--- /dev/null
++++ b/crates/victory-gpu/src/cut_carry.rs
+@@ -0,0 +1,48 @@
++//! If several *submitted* genuine SR inputs precede one FG Present, take resources
++//! from the latest id; retain the boolean history-discontinuity of the not-yet-consumed
++//! group. Never create an input, reuse stale resources or reset on every frame.
++pub(super) trait Sample {
++    fn id(&self)->u64;
++    fn reset(&self)->bool;
++    fn stream(&self)->u64;
++    fn mark_reset(&mut self);
++}
++#[derive(Clone,Copy,PartialEq,Eq,Debug)]pub(super) enum Carry{None,Forward,FromLateOlder}
++pub(super) fn merge<T:Sample>(latest:&mut Option<T>,mut next:T,consumed:u64)->Carry {
++    if next.id()<=consumed{return Carry::None;}
++    let Some(prev)=latest.as_mut() else{*latest=Some(next);return Carry::None;};
++    if next.id()>prev.id(){
++        let carry=prev.id()>consumed && prev.stream()!=0 && prev.stream()==next.stream() && prev.reset() && !next.reset();
++        if carry{next.mark_reset();} *latest=Some(next);
++        if carry{Carry::Forward}else{Carry::None}
++    }else if next.id()<prev.id() && next.stream()!=0 && next.stream()==prev.stream() && next.reset() && !prev.reset(){
++        // The older list became submitted after the newer one, but both are still
++        // unconsumed. Only its discontinuity bit may affect the selected input.
++        prev.mark_reset();Carry::FromLateOlder
++    }else{Carry::None}
++}
++#[cfg(test)]mod tests{
++    use super::*;
++    #[derive(Debug,Clone,Copy,PartialEq)]struct Fake{n:u64,cut:bool,depth:u64,mv:i32,stream:u64}
++    impl Sample for Fake{fn id(&self)->u64{self.n}fn reset(&self)->bool{self.cut}fn stream(&self)->u64{self.stream}fn mark_reset(&mut self){self.cut=true;}}
++    fn f(n:u64,cut:bool)->Fake{Fake{n,cut,depth:n*2,mv:n as i32*3,stream:1}}
++    fn take(latest:&Option<Fake>,consumed:&mut u64)->Option<Fake>{let n=(*latest).filter(|v|v.n>*consumed)?;*consumed=n.n;Some(n)}
++    #[test]fn stock_loses_an_unconsumed_cut(){let mut latest=None;for x in [f(10,true),f(11,false)]{if latest.as_ref().is_none_or(|a:&Fake|a.n<x.n){latest=Some(x);}}assert_eq!(latest,Some(f(11,false)));let mut l=None;assert_eq!(merge(&mut l,f(10,true),9),Carry::None);assert_eq!(merge(&mut l,f(11,false),9),Carry::Forward);assert_eq!(l,Some(f(11,true)));}
++    #[test]fn one_submit_per_present_unchanged(){let mut c=0;let mut l=None;for n in 1..40{let x=f(n,n%4==0);assert_eq!(merge(&mut l,x,c),Carry::None);assert_eq!(take(&l,&mut c),Some(x));assert_eq!(take(&l,&mut c),None);}}
++    #[test]fn out_of_order_keeps_newest_data_and_used_cut(){let mut l=Some(f(13,false));assert_eq!(merge(&mut l,f(12,true),11),Carry::FromLateOlder);assert_eq!(l,Some(f(13,true)));assert_eq!(merge(&mut l,f(12,true),11),Carry::None);}
++    #[test]fn stale_submission_after_present_makes_no_new_work(){let mut l=Some(f(9,false));let mut c=9;assert_eq!(merge(&mut l,f(8,true),c),Carry::None);assert_eq!(take(&l,&mut c),None);merge(&mut l,f(10,false),c);assert_eq!(take(&l,&mut c),Some(f(10,false)));}
++    #[test]fn carry_not_repeated_for_consumed_cut(){let mut c=5;let mut l=Some(f(6,true));merge(&mut l,f(7,false),c);assert_eq!(take(&l,&mut c),Some(f(7,true)));merge(&mut l,f(8,false),c);assert_eq!(take(&l,&mut c),Some(f(8,false)));}
++    #[test]fn all_sequences_match_or_of_unconsumed_resets(){
++       let perms=[[1,2,3],[1,3,2],[2,1,3],[2,3,1],[3,1,2],[3,2,1]];
++       for perm in perms{for cut in 0u32..8{for split in 0u32..8{
++           let mut last=0;let mut wanted=false;let mut hi=0;let mut l=None;
++           for (i,n) in perm.into_iter().enumerate(){let x=f(n,cut&(1<<(n-1))!=0);if n>last{hi=hi.max(n);wanted|=x.cut;}merge(&mut l,x,last);
++             if (split>>i)&1!=0||i==2{let expect=if hi>last{Some(f(hi,wanted))}else{None};assert_eq!(take(&l,&mut last),expect);wanted=false;hi=last;}
++           }
++       }}}
++    }
++    #[test]fn distinct_contexts_never_transfer_a_reset_forward_or_from_late(){let a=Fake{stream:88,..f(10,true)};let b=Fake{stream:89,..f(11,false)};let mut l=Some(a);assert_eq!(merge(&mut l,b,8),Carry::None);assert_eq!(l,Some(b));assert_eq!(merge(&mut l,a,8),Carry::None);assert_eq!(l,Some(b));}
++    #[test]fn unknown_context_is_not_a_shared_stream(){let a=Fake{stream:0,..f(10,true)};let b=Fake{stream:0,..f(12,false)};let mut l=Some(a);assert_eq!(merge(&mut l,b,8),Carry::None);assert_eq!(l,Some(b));}
++    #[test]fn unselected_context_keeps_newest_resource_not_its_reset(){let mut l=Some(f(3,true));let b=Fake{stream:2,..f(4,false)};merge(&mut l,b,2);let c=Fake{stream:1,..f(5,false)};assert_eq!(merge(&mut l,c,2),Carry::None);assert_eq!(l,Some(c));}
++
++}

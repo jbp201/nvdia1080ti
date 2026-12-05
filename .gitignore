@@ -9,3 +9,6 @@
 !src/cadence.py
 !tests/test_cadence.py
 !docs/cadence-baseline.md
+!COPYING-GPL-3.0.txt
+!src/scoped-unconsumed-reset.patch
+!docs/scene-reset.md
