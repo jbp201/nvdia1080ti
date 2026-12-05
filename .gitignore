@@ -9,3 +9,6 @@
 !src/cadence.py
 !tests/test_cadence.py
 !docs/cadence-baseline.md
+!src/overlay_gate.py
+!tests/test_overlay_gate.py
+!docs/hud-after-framegen.md
