@@ -1,0 +1,94 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 49040c7ea4e1d805ee89aff7ca7fc606721c8ada..4b2db2df510de8d008d84a92ccaa6d8205e437b3 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -11693,7 +11693,7 @@
+                 meter: Meter::new(),
+                 composer: None,
+                 panel: panel::Panel::new(),
+-                mfg_pacer: use_mfg.then(crate::helixsr_fg::Pacer::new),
++                mfg_pacer: use_mfg.then(crate::helixsr_fg::Pacer::new).flatten(),
+             })
+         }
+     }
+diff --git a/crates/victory-gpu/src/helixsr_fg.rs b/crates/victory-gpu/src/helixsr_fg.rs
+index c706431ce50456babe9451fa8d1cf6d80ca265f6..cfb8c2c34927310c40cca6ac4e08abafba6d4d5f 100644
+--- a/crates/victory-gpu/src/helixsr_fg.rs
++++ b/crates/victory-gpu/src/helixsr_fg.rs
+@@ -949,6 +949,7 @@
+ 
+ struct PacerShared {
+     job: Option<PacerJob>,
++    // Worker owns a taken job. A queued job alone must not keep resize waiting.
+     busy: bool,
+     flush_now: bool,
+     /// When true, abort remaining sub-frames without presenting (used before
+@@ -971,7 +972,7 @@
+ }
+ 
+ impl Pacer {
+-    pub(crate) fn new() -> Self {
++    pub(crate) fn new() -> Option<Self> {
+         let shared = Arc::new((
+             Mutex::new(PacerShared {
+                 job: None,
+@@ -987,13 +988,14 @@
+         let worker = std::thread::Builder::new()
+             .name("victory-mfg-pacer".into())
+             .spawn(move || pacer_loop(worker_shared))
+-            .ok();
+-        Pacer {
++            .inspect_err(|err| tracing::warn!(%err, "no MFG pacer; presenting real frames only"))
++            .ok()?;
++        Some(Pacer {
+             shared,
+-            worker,
++            worker: Some(worker),
+             last_real: None,
+             avg_frame_ms: 33.333,
+-        }
++        })
+     }
+ 
+     /// Computes smoothed low-latency sub-frame interval (`avg_frame_ms / multiplier`)
+@@ -1075,7 +1077,6 @@
+         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+         s.flush_now = false;
+         s.drop_job = false;
+-        s.busy = true;
+         s.job = Some(job);
+         cvar.notify_all();
+     }
+@@ -1136,7 +1137,9 @@
+                 cvar.notify_all();
+                 break;
+             }
+-            s.job.take()
++            let job = s.job.take();
++            s.busy = job.is_some();
++            job
+         };
+ 
+         if let Some(job) = job {
+@@ -1145,10 +1148,8 @@
+ 
+         let (lock, cvar) = &*shared;
+         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+-        if s.job.is_none() {
+-            s.busy = false;
+-            cvar.notify_all();
+-        }
++        s.busy = false;
++        cvar.notify_all();
+     }
+ 
+     // SAFETY: matches `timeBeginPeriod(1)` above.
+@@ -1853,7 +1854,7 @@
+             let waitable = sc.GetFrameLatencyWaitableObject();
+             assert!(!waitable.is_invalid());
+ 
+-            let pacer = Pacer::new();
++            let pacer = Pacer::new().expect("MFG pacer worker");
+             // Present 3 sub-frames so `pacer_loop::lists` holds live COM refs to
+             // all 3 swapchain back buffers (which previously caused 0x887A0001!).
+             pacer.submit(PacerJob {

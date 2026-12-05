@@ -7,3 +7,5 @@ A dependency-free offline diagnostic for an opt-in Direct3D 12 compatibility ren
 * For an **already collected, local** CSV with columns `event,elapsed_us,kind` (`real` or `generated`), `python src/cadence.py <path-to-your-trace> --window 60 100`. This script neither collects telemetry nor contacts the network. Use a full, contiguous, scene-matched trace, not a loading screen or a menu. Output timestamps do not describe monitor scanout or input lag.
 
 The reference integrations are [VIctory-GTX1080Ti](https://github.com/Mikulovefirefly/VIctory-GTX1080Ti) and [HelixSR](https://github.com/lonewolf0622/HelixSR). No upstream affiliation implied. The tool here uses independently written Python and synthetic tests; no redistribution of either integration is needed.
+
+Experimental topic branch: [pending device validation for a frame-generation resize handshake](docs/pacer-ownership.md). This branch is not promoted to the playback profile.
