@@ -1,0 +1,11 @@
+# Deny by default. Only audited text paths listed explicitly may enter this repository.
+*
+!.gitignore
+!README.md
+!docs/
+!tests/
+!src/
+# Additional files named individually only after review.
+!src/cadence.py
+!tests/test_cadence.py
+!docs/cadence-baseline.md
